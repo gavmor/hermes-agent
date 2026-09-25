@@ -177,7 +177,8 @@ def _task_dict(task: kanban_db.Task, *, latest_summary: Optional[str] = None) ->
     try:
         d["age"] = kanban_db.task_age(task)
     except Exception:
-        d["age"] = {"created_age_seconds": None, "started_age_seconds": None, "time_to_complete_seconds": None}
+        d["age"] = {"created_age_seconds": None, "started_age_seconds": None,
+                    "heartbeat_age_seconds": None, "time_to_complete_seconds": None}
     # Latest non-null run summary (workers hand off via ``task_runs.summary``, not ``tasks.result``).
     d["latest_summary"] = latest_summary
     return d
@@ -1107,15 +1108,63 @@ def _load_config_or_empty() -> dict:
         return {}
 
 
+# Card staleness tiers in seconds, per status: amber after a grace window, red when
+# clearly stuck. These are the historical hardcoded values from the dashboard bundle —
+# an unset ``dashboard.kanban.staleness`` must reproduce them exactly. The bundle keeps
+# an identical copy as its own fallback for when ``GET /config`` is unreachable.
+_DEFAULT_STALENESS: dict[str, dict[str, int]] = {
+    "ready":   {"amber": 1 * 60 * 60,       "red": 24 * 60 * 60},
+    "running": {"amber": 10 * 60,           "red": 60 * 60},
+    "blocked": {"amber": 1 * 60 * 60,       "red": 24 * 60 * 60},
+    "todo":    {"amber": 7 * 24 * 60 * 60,  "red": 30 * 24 * 60 * 60},
+}
+
+# Which clock the ``running`` tier measures. ``started`` (default) is the historical
+# behaviour: wall-clock age since the worker started, which drifts from what the
+# dispatcher actually enforces — it reclaims on ``kanban.dispatch_stale_timeout_seconds``
+# AND a heartbeat older than an hour (kanban_db.DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS).
+# ``heartbeat`` measures time since the last ``kanban_heartbeat`` instead (falling back to
+# start age when a run has not heartbeat yet), so the colour tracks liveness, not duration.
+_STALENESS_RUNNING_BASES = ("started", "heartbeat")
+
+
+def _coerce_staleness(raw: Any) -> dict[str, dict[str, int]]:
+    """Merge user ``staleness`` overrides over :data:`_DEFAULT_STALENESS`.
+
+    Per status, ``amber`` and ``red`` are optional and independently overridable;
+    anything non-numeric, negative, or naming an unknown status is dropped rather than
+    raising, so one typo in ``config.yaml`` cannot 500 the board for every card.
+    """
+    merged = {status: dict(tiers) for status, tiers in _DEFAULT_STALENESS.items()}
+    if not isinstance(raw, dict):
+        return merged
+    for status, tiers in raw.items():
+        if status not in merged or not isinstance(tiers, dict):
+            continue
+        for tier in ("amber", "red"):
+            if tier not in tiers:
+                continue
+            try:
+                value = int(tiers[tier])
+            except (TypeError, ValueError):
+                continue
+            if value >= 0:
+                merged[status][tier] = value
+    return merged
+
+
 @router.get("/config")
 def get_config():
     """Kanban dashboard preferences from the ``dashboard.kanban`` config section."""
     k_cfg = (_load_config_or_empty().get("dashboard") or {}).get("kanban") or {}
+    basis = str(k_cfg.get("staleness_running_basis") or "started").strip().lower()
     return {
         "default_tenant": k_cfg.get("default_tenant") or "",
         "lane_by_profile": bool(k_cfg.get("lane_by_profile", True)),
         "include_archived_by_default": bool(k_cfg.get("include_archived_by_default", False)),
-        "render_markdown": bool(k_cfg.get("render_markdown", True))}
+        "render_markdown": bool(k_cfg.get("render_markdown", True)),
+        "staleness": _coerce_staleness(k_cfg.get("staleness")),
+        "staleness_running_basis": basis if basis in _STALENESS_RUNNING_BASES else "started"}
 
 
 # --- Home-channel subscriptions (per-task, per-platform toggles) -------------

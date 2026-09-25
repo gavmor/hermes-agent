@@ -875,7 +875,7 @@ All routes are mounted under `/api/plugins/kanban/` and protected by the dashboa
 | `POST` | `/links` | Add a dependency (`parent_id` → `child_id`) |
 | `DELETE` | `/links?parent_id=…&child_id=…` | Remove a dependency |
 | `POST` | `/dispatch?max=…&dry_run=…` | Nudge the dispatcher — skip the 60 s wait |
-| `GET` | `/config` | Read `dashboard.kanban` preferences from `config.yaml` — `default_tenant`, `lane_by_profile`, `include_archived_by_default`, `render_markdown` |
+| `GET` | `/config` | Read `dashboard.kanban` preferences from `config.yaml` — `default_tenant`, `lane_by_profile`, `include_archived_by_default`, `render_markdown`, plus the resolved card-`staleness` thresholds and `staleness_running_basis` |
 | `WS` | `/events?since=<event_id>` | Live stream of `task_events` rows |
 
 Every handler is a thin wrapper — the plugin is ~700 lines of Python (router + WebSocket tail + bulk batcher + config reader) and adds no new business logic. A tiny `_conn()` helper auto-initializes `kanban.db` on every read and write, so a fresh install works whether the user opened the dashboard first, hit the REST API directly, or ran `hermes kanban init`.
@@ -894,6 +894,49 @@ dashboard:
 ```
 
 Each key is optional and falls back to the shown default.
+
+#### Card staleness colours
+
+Cards are tinted amber after a grace window and red when they look stuck. The
+thresholds are per status, in seconds, and default to:
+
+| Status | amber | red |
+| --- | --- | --- |
+| `running` | 10 m | 1 h |
+| `ready` | 1 h | 24 h |
+| `blocked` | 1 h | 24 h |
+| `todo` | 7 d | 30 d |
+
+`running` is measured from `started_at`, every other status from `created_at`.
+Override any status (and either tier independently) under `staleness`:
+
+```yaml
+dashboard:
+  kanban:
+    staleness:
+      running:
+        amber: 3600                   # 1 h
+        red: 14400                    # 4 h
+    staleness_running_basis: heartbeat
+```
+
+`staleness_running_basis` picks which clock the `running` tier reads:
+
+- `started` (default) — wall-clock age since the worker started. A long but
+  perfectly healthy job (a multi-hour render, a large crawl) goes red simply
+  for taking a while, and a worker that died at 59 minutes still looks fine.
+- `heartbeat` — time since the worker's last [`kanban_heartbeat`](#how-workers-interact-with-the-board),
+  falling back to start age when a run hasn't heartbeat yet. This tracks
+  liveness rather than duration, and is much closer to what the dispatcher
+  actually enforces: it reclaims a task only when it is running past
+  `kanban.dispatch_stale_timeout_seconds` **and** its heartbeat is over an hour
+  stale. Pairing `staleness_running_basis: heartbeat` with `running: {amber: 1h,
+  red: 4h}` makes the colour mean "the dispatcher is about to reclaim this",
+  which is usually what an operator scanning the board wants to know.
+
+Unrecognised statuses, non-numeric or negative values, and unknown basis names
+are ignored in favour of the defaults, so a typo degrades the colour rather than
+breaking the board.
 
 ### Security model
 

@@ -1015,6 +1015,130 @@ def test_config_reads_dashboard_kanban_section(tmp_path, monkeypatch, client):
 
 
 # ---------------------------------------------------------------------------
+# /config — card staleness thresholds
+#
+# The dashboard used to hardcode its staleness tiers in the JS bundle, which
+# meant a running card went red at 1h of wall-clock age regardless of whether
+# the worker was healthy. The dispatcher's actual reclaim rule is different
+# (``kanban.dispatch_stale_timeout_seconds`` AND a heartbeat older than
+# ``DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS``), so the colour was misleading:
+# a healthy 9h GPU render was painted "clearly stuck" while a worker that died
+# at 59 minutes looked fine.
+#
+# These tests pin the config contract the bundle consumes.
+# ---------------------------------------------------------------------------
+
+
+_HISTORICAL_STALENESS = {
+    "ready": {"amber": 3600, "red": 86400},
+    "running": {"amber": 600, "red": 3600},
+    "blocked": {"amber": 3600, "red": 86400},
+    "todo": {"amber": 604800, "red": 2592000},
+}
+
+
+def test_config_staleness_defaults_reproduce_historical_behaviour(client):
+    """No ``staleness`` key -> exactly the thresholds the bundle used to hardcode."""
+    r = client.get("/api/plugins/kanban/config")
+    assert r.status_code == 200
+    data = r.json()
+    assert data["staleness"] == _HISTORICAL_STALENESS
+    assert data["staleness_running_basis"] == "started"
+
+
+def test_config_staleness_overrides_merge_over_defaults(client):
+    """Per-status, per-tier overrides; unmentioned statuses/tiers keep defaults."""
+    home = Path(os.environ["HERMES_HOME"])
+    (home / "config.yaml").write_text(
+        "dashboard:\n"
+        "  kanban:\n"
+        "    staleness:\n"
+        "      running:\n"
+        "        amber: 3600\n"
+        "        red: 14400\n"
+        "      todo:\n"
+        "        amber: 60\n"          # red omitted -> keeps the 30d default
+        "    staleness_running_basis: heartbeat\n"
+    )
+    data = client.get("/api/plugins/kanban/config").json()
+
+    assert data["staleness"]["running"] == {"amber": 3600, "red": 14400}
+    assert data["staleness"]["todo"] == {"amber": 60, "red": 2592000}
+    # Statuses the operator didn't mention are untouched.
+    assert data["staleness"]["ready"] == _HISTORICAL_STALENESS["ready"]
+    assert data["staleness"]["blocked"] == _HISTORICAL_STALENESS["blocked"]
+    assert data["staleness_running_basis"] == "heartbeat"
+
+
+@pytest.mark.parametrize(
+    "yaml_body",
+    [
+        "    staleness: not-a-mapping\n",                             # wrong type at the root
+        "    staleness:\n      running: 3600\n",                      # wrong type per status
+        "    staleness:\n      running:\n        amber: abc\n",       # non-numeric tier
+        "    staleness:\n      running:\n        amber: -5\n",        # negative tier
+        "    staleness:\n      nosuchstatus:\n        amber: 1\n",    # unknown status
+    ],
+)
+def test_config_staleness_ignores_malformed_values(client, yaml_body):
+    """A typo in config.yaml degrades to defaults — it must never 500 the board."""
+    home = Path(os.environ["HERMES_HOME"])
+    (home / "config.yaml").write_text("dashboard:\n  kanban:\n" + yaml_body)
+
+    r = client.get("/api/plugins/kanban/config")
+    assert r.status_code == 200
+    assert r.json()["staleness"] == _HISTORICAL_STALENESS
+
+
+def test_config_staleness_running_basis_rejects_unknown_values(client):
+    """An unrecognised basis falls back to the historical ``started`` behaviour."""
+    home = Path(os.environ["HERMES_HOME"])
+    (home / "config.yaml").write_text(
+        "dashboard:\n  kanban:\n    staleness_running_basis: wallclock\n"
+    )
+    assert client.get("/api/plugins/kanban/config").json()["staleness_running_basis"] == "started"
+
+
+def test_board_cards_expose_heartbeat_age(client):
+    """``age.heartbeat_age_seconds`` is what the heartbeat basis colours on.
+
+    None until the worker heartbeats, then seconds since the last one.
+    """
+    tid = client.post("/api/plugins/kanban/tasks", json={"title": "hb", "assignee": "w"}).json()["task"]["id"]
+
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    conn = kbc.connect()
+    try:
+        kb.claim_task(conn, tid)
+
+        def _card():
+            board = client.get("/api/plugins/kanban/board").json()
+            return next(t for col in board["columns"] for t in col["tasks"] if t["id"] == tid)
+
+        # Claimed but not yet heartbeat: the field exists and is None, so the
+        # bundle can detect "no heartbeat" and fall back to start age.
+        card = _card()
+        assert "heartbeat_age_seconds" in card["age"]
+        assert card["age"]["heartbeat_age_seconds"] is None
+        assert card["age"]["started_age_seconds"] is not None
+
+        # Backdate the heartbeat and confirm the derived age tracks it.
+        conn.execute(
+            "UPDATE tasks SET last_heartbeat_at = ? WHERE id = ?",
+            (int(time.time()) - 7200, tid),
+        )
+        conn.commit()
+
+        hb_age = _card()["age"]["heartbeat_age_seconds"]
+        assert hb_age is not None
+        assert 7100 <= hb_age <= 7300
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
 # Runs surfacing (vulcan-artivus RFC feedback)
 # ---------------------------------------------------------------------------
 

@@ -4122,14 +4122,22 @@ def _to_epoch(val) -> Optional[int]:
 
 
 def task_age(task: Task) -> dict:
-    """Return age metrics for a single task. All values are seconds or None."""
+    """Return age metrics for a single task. All values are seconds or None.
+
+    ``heartbeat_age_seconds`` is time since the worker's last ``kanban_heartbeat``
+    (None when the run has not heartbeat yet). Unlike ``started_age_seconds`` it
+    tracks liveness rather than duration, which is what ``release_stale_claims``
+    actually gates on via ``DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS``.
+    """
     now = int(time.time())
     _c = _to_epoch(task.created_at)
     _s = _to_epoch(task.started_at)
     _co = _to_epoch(task.completed_at)
+    _hb = _to_epoch(getattr(task, "last_heartbeat_at", None))
     return {
         "created_age_seconds": now - _c if _c is not None else None,
         "started_age_seconds": now - _s if _s is not None else None,
+        "heartbeat_age_seconds": now - _hb if _hb is not None else None,
         "time_to_complete_seconds": _co - (_s or _c) if _co is not None else None,
     }
 

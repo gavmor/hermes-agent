@@ -1318,6 +1318,7 @@
         }),
         h(BoardColumns, {
           board: filteredBoard,
+          config: config,
           boardMeta: boardList.find(function (item) { return item.slug === board; }) || null,
           laneByProfile,
           selectedIds,
@@ -2902,6 +2903,7 @@
         return h(Column, {
           key: col.name,
           column: col,
+          config: props.config,
           boardMeta: props.boardMeta,
           laneByProfile: props.laneByProfile,
           selectedIds: props.selectedIds,
@@ -3044,6 +3046,7 @@
                   lane.tasks.map(function (tk) {
                     return h(TaskCard, {
                       key: tk.id, task: tk,
+                      config: props.config,
                       selected: props.selectedIds.has(tk.id),
                       failed: props.failedIds && props.failedIds.has(tk.id),
                       draggingTaskId: props.draggingTaskId,
@@ -3058,6 +3061,7 @@
             : props.column.tasks.map(function (tk) {
                 return h(TaskCard, {
                   key: tk.id, task: tk,
+                  config: props.config,
                   selected: props.selectedIds.has(tk.id),
                   failed: props.failedIds && props.failedIds.has(tk.id),
                   draggingTaskId: props.draggingTaskId,
@@ -3076,7 +3080,11 @@
   // -------------------------------------------------------------------------
 
   // Staleness tiers — amber after a grace window, red when clearly stuck.
-  // Values below are seconds.
+  // Values below are seconds. These are the FALLBACK defaults: the backend
+  // serves the effective thresholds (defaults merged with the user's
+  // `dashboard.kanban.staleness` config) via GET /config, and this copy is
+  // only used before that response lands or when it fails. Keep it in sync
+  // with `_DEFAULT_STALENESS` in plugin_api.py.
   const STALENESS = {
     ready:   { amber: 1 * 60 * 60,   red: 24 * 60 * 60 },
     running: { amber: 10 * 60,       red: 60 * 60 },
@@ -3084,15 +3092,29 @@
     todo:    { amber: 7 * 24 * 60 * 60, red: 30 * 24 * 60 * 60 },
   };
 
-  function stalenessClass(task) {
+  // Which clock the `running` tier measures. "started" (default) is wall-clock
+  // age since the worker started; "heartbeat" is time since the last
+  // kanban_heartbeat, which is what the dispatcher's reclaim rule actually
+  // gates on. Config key: `dashboard.kanban.staleness_running_basis`.
+  function runningAge(task, basis) {
+    if (basis === "heartbeat" && task.age.heartbeat_age_seconds != null) {
+      return task.age.heartbeat_age_seconds;
+    }
+    return task.age.started_age_seconds;
+  }
+
+  // `config` is the GET /config payload (or null before it loads).
+  function stalenessClass(task, config) {
     if (!task || !task.age) return "";
+    const basis = (config && config.staleness_running_basis) || "started";
     const age = task.status === "running"
-      ? task.age.started_age_seconds
+      ? runningAge(task, basis)
       : task.age.created_age_seconds;
-    const tier = STALENESS[task.status];
+    const tiers = (config && config.staleness) || STALENESS;
+    const tier = tiers[task.status] || STALENESS[task.status];
     if (!tier || age == null) return "";
-    if (age >= tier.red)   return "hermes-kanban-card--stale-red";
-    if (age >= tier.amber) return "hermes-kanban-card--stale-amber";
+    if (tier.red != null && age >= tier.red)     return "hermes-kanban-card--stale-red";
+    if (tier.amber != null && age >= tier.amber) return "hermes-kanban-card--stale-amber";
     return "";
   }
 
@@ -3159,7 +3181,7 @@
         props.selected ? "hermes-kanban-card--selected" : "",
         props.failed ? "hermes-kanban-card--failed" : "",
         props.draggingSource ? "hermes-kanban-card--dragging-source" : "",
-        stalenessClass(t),
+        stalenessClass(t, props.config),
       ),
       draggable: true,
       tabIndex: 0,
